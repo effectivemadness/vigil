@@ -66,7 +66,7 @@ public final class AppSettings {
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         let savedInterval = defaults.double(forKey: Keys.samplingInterval)
-        self.samplingInterval = SamplingIntervalOption(rawValue: savedInterval) ?? .oneSecond
+        self.samplingInterval = SamplingIntervalOption(rawValue: savedInterval) ?? .twoSeconds
 
         let savedRetention = defaults.integer(forKey: Keys.retentionDays)
         self.retentionDays = RetentionDaysOption(rawValue: savedRetention) ?? .thirtyDays

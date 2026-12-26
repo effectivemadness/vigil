@@ -1,5 +1,6 @@
 import VigilCore
 import Foundation
+import SQLite3
 import XCTest
 
 final class HistoryStoreTests: XCTestCase {
@@ -204,5 +205,92 @@ final class HistoryStoreTests: XCTestCase {
         // Expired row removed; 3 old rows collapsed into 1; 1 fresh row kept -> 2 total system rows.
         XCTAssertEqual(stats.systemSampleCount, 2)
         XCTAssertEqual(stats.processSampleCount, 2)
+    }
+
+    func testBatchedEnqueueFlushesOnReadAndThreshold() async throws {
+        let dbPath = makeTempDBPath()
+        let store = try HistoryStore(path: dbPath, batchFlushCount: 5, batchMaxAgeSeconds: 60)
+        let base = Date(timeIntervalSince1970: 1_750_010_000)
+
+        let proc = makeProcess(pid: 77, name: "Builder", bundleID: "com.example.builder", cpu: 42.0, mem: 300_000_000, diskWrite: 8_000_000)
+        for i in 0..<3 {
+            try await store.enqueueSample(
+                system: makeSystem(timestamp: base.addingTimeInterval(Double(i * 2)), cpu: 42.0, diskWrite: 8_000_000),
+                processes: [proc],
+                sampleIntervalSeconds: 2.0
+            )
+        }
+
+        // Read queries automatically flush pending samples so data is immediately visible.
+        let top = try await store.queryTopProcesses(from: base, to: base.addingTimeInterval(10))
+        XCTAssertEqual(top.count, 1)
+        XCTAssertEqual(top.first?.processKey, "com.example.builder")
+        XCTAssertEqual(top.first?.sampleCount, 3)
+
+        // Adding 5 more samples triggers automatic threshold flush.
+        for i in 3..<8 {
+            try await store.enqueueSample(
+                system: makeSystem(timestamp: base.addingTimeInterval(Double(i * 2)), cpu: 50.0, diskWrite: 8_000_000),
+                processes: [proc],
+                sampleIntervalSeconds: 2.0
+            )
+        }
+        let stats = try await store.databaseStats()
+        XCTAssertEqual(stats.systemSampleCount, 8)
+    }
+
+    func testMigratesLegacyV1SchemaToNormalizedV2WithoutDataLoss() async throws {
+        let dbPath = makeTempDBPath()
+        var rawDB: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbPath, &rawDB), SQLITE_OK)
+        let createLegacySQL = """
+        CREATE TABLE system_samples (
+            ts INTEGER NOT NULL PRIMARY KEY,
+            sample_sec REAL NOT NULL,
+            cpu_total REAL NOT NULL,
+            cpu_user REAL NOT NULL,
+            cpu_sys REAL NOT NULL,
+            mem_used INTEGER NOT NULL,
+            mem_pct REAL NOT NULL,
+            mem_pressure INTEGER NOT NULL,
+            swap_used INTEGER NOT NULL,
+            disk_read_bps REAL NOT NULL,
+            disk_write_bps REAL NOT NULL,
+            net_in_bps REAL NOT NULL,
+            net_out_bps REAL NOT NULL
+        );
+        CREATE TABLE process_samples (
+            ts INTEGER NOT NULL,
+            sample_sec REAL NOT NULL,
+            pid INTEGER NOT NULL,
+            process_key TEXT NOT NULL,
+            name TEXT NOT NULL,
+            bundle_id TEXT,
+            exec_path TEXT NOT NULL,
+            cpu_pct REAL NOT NULL,
+            mem_bytes INTEGER NOT NULL,
+            disk_read_bps REAL NOT NULL,
+            disk_write_bps REAL NOT NULL,
+            threads INTEGER NOT NULL
+        );
+        INSERT INTO system_samples VALUES (1750000000, 1.0, 25.0, 18.0, 7.0, 8000000000, 50.0, 1, 0, 1000, 2000, 0, 0);
+        INSERT INTO process_samples VALUES (1750000000, 1.0, 501, 'com.legacy.app', 'LegacyApp', 'com.legacy.app', '/Applications/LegacyApp.app/Contents/MacOS/LegacyApp', 22.5, 500000000, 1000, 2000, 6);
+        INSERT INTO process_samples VALUES (1750000002, 1.0, 501, 'com.legacy.app', 'LegacyApp', 'com.legacy.app', '/Applications/LegacyApp.app/Contents/MacOS/LegacyApp', 30.0, 510000000, 0, 4000, 6);
+        """
+        XCTAssertEqual(sqlite3_exec(rawDB, createLegacySQL, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(rawDB)
+
+        // Opening with HistoryStore should migrate v1 -> v2 transparently.
+        let store = try HistoryStore(path: dbPath)
+        let from = Date(timeIntervalSince1970: 1_749_999_990)
+        let to = Date(timeIntervalSince1970: 1_750_000_010)
+        let top = try await store.queryTopProcesses(from: from, to: to)
+        XCTAssertEqual(top.count, 1)
+        XCTAssertEqual(top.first?.processKey, "com.legacy.app")
+        XCTAssertEqual(top.first?.sampleCount, 2)
+        XCTAssertEqual(top.first?.peakCPUPercent ?? 0, 30.0, accuracy: 0.01)
+
+        let timeline = try await store.queryProcessTimeline(processKey: "com.legacy.app", from: from, to: to)
+        XCTAssertEqual(timeline.count, 2)
     }
 }

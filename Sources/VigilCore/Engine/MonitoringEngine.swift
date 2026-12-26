@@ -42,6 +42,7 @@ public final class MonitoringEngine {
         timer?.cancel()
         timer = nil
         isRunning = false
+        historyStore.flushSync()
     }
 
     public func updateSamplingInterval(_ option: SamplingIntervalOption) {
@@ -135,7 +136,7 @@ public final class MonitoringEngine {
                     let currentInterval = self.settings.samplingInterval.rawValue
                     let store = self.historyStore
                     Task.detached(priority: .utility) {
-                        try? await store.recordSample(
+                        try? await store.enqueueSample(
                             system: sys,
                             processes: procs,
                             sampleIntervalSeconds: currentInterval,
